@@ -42,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private var frames = 0
     private var lastStamp = System.nanoTime()
     private var fps = 0
+    private var cb = 0
+    private var cbFps = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -100,6 +102,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onFrame(frame: ByteBuffer) {
+        cb++
         if (busy) return
         val size = helper?.previewSize ?: return
         val w = size.width
@@ -151,11 +154,13 @@ class MainActivity : AppCompatActivity() {
         if (now - lastStamp > 1_000_000_000L) {
             fps = frames
             frames = 0
+            cbFps = cb
+            cb = 0
             lastStamp = now
         }
         runOnUiThread {
             imageView.setImageBitmap(bmp)
-            info.text = "${w}x${h}  ${fps} fps  ${ms} ms"
+            info.text = "${w}x${h}  show ${fps}/s  recv ${cbFps}/s  ${ms} ms"
             busy = false
         }
     }
