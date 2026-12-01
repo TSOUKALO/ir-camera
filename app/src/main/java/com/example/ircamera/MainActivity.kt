@@ -84,6 +84,9 @@ class MainActivity : AppCompatActivity() {
 
         override fun onCameraOpen(device: UsbDevice?) {
             val h = helper ?: return
+            val sizes = h.supportedSizeList
+            val pick = sizes?.filter { it.width <= 640 }?.maxByOrNull { it.width * it.height }
+            if (pick != null) h.previewSize = pick
             h.startPreview()
             h.addSurface(surfaceView.holder.surface, false)
             h.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
