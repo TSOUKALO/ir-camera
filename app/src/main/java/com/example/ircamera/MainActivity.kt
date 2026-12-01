@@ -23,6 +23,7 @@ class MainActivity : AppCompatActivity() {
     private var helper: ICameraHelper? = null
     private lateinit var surfaceView: SurfaceView
     private lateinit var imageView: ImageView
+    private lateinit var info: TextView
 
     @Volatile private var blackLevel = 0.10f
     @Volatile private var gain = 2.0f
@@ -30,11 +31,17 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var accum = 0.30f
     @Volatile private var green = true
 
-    private var acc: FloatArray? = null
+    private var acc: IntArray? = null
     private var pixels: IntArray? = null
     private var bmp: Bitmap? = null
     private var buf: ByteArray? = null
+    private val inLut = IntArray(256)
+    private val outLut = IntArray(256)
     @Volatile private var busy = false
+
+    private var frames = 0
+    private var lastStamp = System.nanoTime()
+    private var fps = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,37 +104,55 @@ class MainActivity : AppCompatActivity() {
         val n = w * h
         if (frame.remaining() < n) return
         busy = true
+        val t0 = System.nanoTime()
 
         if (buf == null || buf!!.size != n) {
             buf = ByteArray(n)
-            acc = FloatArray(n)
+            acc = IntArray(n)
             pixels = IntArray(n)
             bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         }
         val data = buf!!
         frame.get(data, 0, n)
 
-        val a = acc!!
-        val px = pixels!!
         val bl = blackLevel
         val g = gain
         val c = contrast
-        val k = accum
         val gr = green
         val scale = 1f / (1f - bl)
-
-        for (i in 0 until n) {
-            var v = (data[i].toInt() and 0xFF) / 255f
-            v = (v - bl).coerceAtLeast(0f) * scale
-            a[i] = a[i] * (1f - k) + v * k
-            var o = a[i] * g
+        for (j in 0..255) {
+            val f = j / 255f
+            val v = (f - bl).coerceAtLeast(0f) * scale
+            inLut[j] = (v * 255f).toInt().coerceIn(0, 255)
+            var o = f * g
             o = (o - 0.5f) * c + 0.5f
             val q = (o.coerceIn(0f, 1f) * 255f).toInt()
-            px[i] = if (gr) Color.rgb(0, q, 0) else Color.rgb(q, q, q)
+            outLut[j] = if (gr) Color.rgb(0, q, 0) else Color.rgb(q, q, q)
+        }
+        val k = (accum * 256f).toInt().coerceIn(1, 256)
+
+        val a = acc!!
+        val px = pixels!!
+        for (i in 0 until n) {
+            val v = inLut[data[i].toInt() and 0xFF] shl 8
+            var x = a[i]
+            x += ((v - x) * k) shr 8
+            a[i] = x
+            px[i] = outLut[x shr 8]
         }
         bmp!!.setPixels(px, 0, w, 0, 0, w, h)
+
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        frames++
+        val now = System.nanoTime()
+        if (now - lastStamp > 1_000_000_000L) {
+            fps = frames
+            frames = 0
+            lastStamp = now
+        }
         runOnUiThread {
             imageView.setImageBitmap(bmp)
+            info.text = "${w}x${h}  ${fps} fps  ${ms} ms"
             busy = false
         }
     }
@@ -144,6 +169,13 @@ class MainActivity : AppCompatActivity() {
         imageView.scaleType = ImageView.ScaleType.FIT_CENTER
         root.addView(imageView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        info = TextView(this)
+        info.setTextColor(Color.WHITE)
+        info.setBackgroundColor(Color.parseColor("#99000000"))
+        info.setPadding(16, 4, 16, 4)
+        root.addView(info, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
