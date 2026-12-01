@@ -1,22 +1,27 @@
 package com.example.ircamera
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.hardware.usb.UsbDevice
+import android.os.Bundle
 import android.view.Gravity
-import android.view.LayoutInflater
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
-import com.jiangdongguo.ausbc.MultiCameraClient
-import com.jiangdongguo.ausbc.base.CameraActivity
-import com.jiangdongguo.ausbc.callback.ICameraStateCallBack
-import com.jiangdongguo.ausbc.callback.IPreviewDataCallBack
-import com.jiangdongguo.ausbc.widget.AspectRatioTextureView
-import com.jiangdongguo.ausbc.widget.IAspectRatio
+import androidx.appcompat.app.AppCompatActivity
+import com.herohan.uvcapp.CameraHelper
+import com.herohan.uvcapp.ICameraHelper
+import com.serenegiant.usb.IFrameCallback
+import com.serenegiant.usb.UVCCamera
+import java.nio.ByteBuffer
 
-class MainActivity : CameraActivity() {
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var textureView: AspectRatioTextureView
+    private var helper: ICameraHelper? = null
+    private lateinit var surfaceView: SurfaceView
     private lateinit var imageView: ImageView
 
     @Volatile private var blackLevel = 0.10f
@@ -28,19 +33,111 @@ class MainActivity : CameraActivity() {
     private var acc: FloatArray? = null
     private var pixels: IntArray? = null
     private var bmp: Bitmap? = null
+    private var buf: ByteArray? = null
     @Volatile private var busy = false
 
-    override fun getCameraView(): IAspectRatio? = textureView
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(buildUi())
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+        } else {
+            initCamera()
+        }
+    }
 
-    override fun getCameraViewContainer(): ViewGroup? = null
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        initCamera()
+    }
 
-    override fun getRootView(layoutInflater: LayoutInflater): View? {
+    private fun initCamera() {
+        if (helper != null) return
+        val h = CameraHelper()
+        h.setStateCallback(stateCallback)
+        helper = h
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        helper?.release()
+        helper = null
+    }
+
+    private val stateCallback = object : ICameraHelper.StateCallback {
+        override fun onAttach(device: UsbDevice?) {
+            helper?.selectDevice(device)
+        }
+
+        override fun onDeviceOpen(device: UsbDevice?, isFirstOpen: Boolean) {
+            helper?.openCamera()
+        }
+
+        override fun onCameraOpen(device: UsbDevice?) {
+            val h = helper ?: return
+            h.startPreview()
+            h.addSurface(surfaceView.holder.surface, false)
+            h.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
+                UVCCamera.PIXEL_FORMAT_NV21)
+        }
+
+        override fun onCameraClose(device: UsbDevice?) {}
+        override fun onDeviceClose(device: UsbDevice?) {}
+        override fun onDetach(device: UsbDevice?) {}
+        override fun onCancel(device: UsbDevice?) {}
+    }
+
+    private fun onFrame(frame: ByteBuffer) {
+        if (busy) return
+        val size = helper?.previewSize ?: return
+        val w = size.width
+        val h = size.height
+        val n = w * h
+        if (frame.remaining() < n) return
+        busy = true
+
+        if (buf == null || buf!!.size != n) {
+            buf = ByteArray(n)
+            acc = FloatArray(n)
+            pixels = IntArray(n)
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        }
+        val data = buf!!
+        frame.get(data, 0, n)
+
+        val a = acc!!
+        val px = pixels!!
+        val bl = blackLevel
+        val g = gain
+        val c = contrast
+        val k = accum
+        val gr = green
+        val scale = 1f / (1f - bl)
+
+        for (i in 0 until n) {
+            var v = (data[i].toInt() and 0xFF) / 255f
+            v = (v - bl).coerceAtLeast(0f) * scale
+            a[i] = a[i] * (1f - k) + v * k
+            var o = a[i] * g
+            o = (o - 0.5f) * c + 0.5f
+            val q = (o.coerceIn(0f, 1f) * 255f).toInt()
+            px[i] = if (gr) Color.rgb(0, q, 0) else Color.rgb(q, q, q)
+        }
+        bmp!!.setPixels(px, 0, w, 0, 0, w, h)
+        runOnUiThread {
+            imageView.setImageBitmap(bmp)
+            busy = false
+        }
+    }
+
+    private fun buildUi(): View {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
-        textureView = AspectRatioTextureView(this)
-        root.addView(textureView, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        surfaceView = SurfaceView(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(2, 2))
 
         imageView = ImageView(this)
         imageView.setBackgroundColor(Color.BLACK)
@@ -90,59 +187,5 @@ class MainActivity : CameraActivity() {
         row.addView(label)
         row.addView(sb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         return row
-    }
-
-    override fun onCameraState(
-        self: MultiCameraClient.ICamera,
-        code: ICameraStateCallBack.State,
-        msg: String?
-    ) {
-        super.onCameraState(self, code, msg)
-        if (code == ICameraStateCallBack.State.OPENED) {
-            self.addPreviewDataCallBack(object : IPreviewDataCallBack {
-                override fun onPreviewData(
-                    data: ByteArray?, width: Int, height: Int,
-                    format: IPreviewDataCallBack.DataFormat
-                ) {
-                    if (data != null) process(data, width, height)
-                }
-            })
-        }
-    }
-
-    private fun process(data: ByteArray, w: Int, h: Int) {
-        if (busy) return
-        busy = true
-        val n = w * h
-        if (data.size < n) { busy = false; return }
-
-        if (acc == null || acc!!.size != n) {
-            acc = FloatArray(n)
-            pixels = IntArray(n)
-            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        }
-        val a = acc!!
-        val px = pixels!!
-        val bl = blackLevel
-        val g = gain
-        val c = contrast
-        val k = accum
-        val gr = green
-        val scale = 1f / (1f - bl)
-
-        for (i in 0 until n) {
-            var v = (data[i].toInt() and 0xFF) / 255f
-            v = (v - bl).coerceAtLeast(0f) * scale
-            a[i] = a[i] * (1f - k) + v * k
-            var o = a[i] * g
-            o = (o - 0.5f) * c + 0.5f
-            val q = (o.coerceIn(0f, 1f) * 255f).toInt()
-            px[i] = if (gr) Color.rgb(0, q, 0) else Color.rgb(q, q, q)
-        }
-        bmp!!.setPixels(px, 0, w, 0, 0, w, h)
-        runOnUiThread {
-            imageView.setImageBitmap(bmp)
-            busy = false
-        }
     }
 }
