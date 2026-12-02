@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private var fps = 0
     private var cb = 0
     private var cbFps = 0
+    @Volatile private var sizeText = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +90,9 @@ class MainActivity : AppCompatActivity() {
             val sizes = h.supportedSizeList
             val pick = sizes?.filter { it.width <= 640 }?.maxByOrNull { it.width * it.height }
             if (pick != null) h.previewSize = pick
+            sizeText = "picked: " + (pick?.toString() ?: "none") + "\n" +
+                (sizes?.filter { it.width <= 1280 }?.take(12)
+                    ?.joinToString("\n") { it.toString() } ?: "no sizes")
             h.startPreview()
             h.addSurface(surfaceView.holder.surface, false)
             h.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
@@ -160,7 +164,7 @@ class MainActivity : AppCompatActivity() {
         }
         runOnUiThread {
             imageView.setImageBitmap(bmp)
-            info.text = "${w}x${h}  show ${fps}/s  recv ${cbFps}/s  ${ms} ms"
+            info.text = "${w}x${h}  show ${fps}/s  recv ${cbFps}/s  ${ms} ms\n$sizeText"
             busy = false
         }
     }
@@ -180,6 +184,7 @@ class MainActivity : AppCompatActivity() {
 
         info = TextView(this)
         info.setTextColor(Color.WHITE)
+        info.textSize = 10f
         info.setBackgroundColor(Color.parseColor("#99000000"))
         info.setPadding(16, 4, 16, 4)
         root.addView(info, FrameLayout.LayoutParams(
