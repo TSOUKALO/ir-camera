@@ -3,6 +3,7 @@ package com.example.ircamera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.hardware.usb.UsbDevice
 import android.os.Bundle
@@ -30,11 +31,13 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var contrast = 1.5f
     @Volatile private var accum = 0.30f
     @Volatile private var green = true
+    @Volatile private var rawMode = true
 
     private var acc: IntArray? = null
     private var pixels: IntArray? = null
     private var bmp: Bitmap? = null
     private var buf: ByteArray? = null
+    private var jpg: ByteArray? = null
     private val inLut = IntArray(256)
     private val outLut = IntArray(256)
     @Volatile private var busy = false
@@ -44,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var fps = 0
     private var cb = 0
     private var cbFps = 0
+    @Volatile private var fail = 0
     @Volatile private var sizeText = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,6 +80,11 @@ class MainActivity : AppCompatActivity() {
         helper = null
     }
 
+    private fun applyCallback() {
+        helper?.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
+            if (rawMode) UVCCamera.PIXEL_FORMAT_RAW else UVCCamera.PIXEL_FORMAT_NV21)
+    }
+
     private val stateCallback = object : ICameraHelper.StateCallback {
         override fun onAttach(device: UsbDevice?) {
             helper?.selectDevice(device)
@@ -90,13 +99,10 @@ class MainActivity : AppCompatActivity() {
             val sizes = h.supportedSizeList
             val pick = sizes?.filter { it.width <= 640 }?.maxByOrNull { it.width * it.height }
             if (pick != null) h.previewSize = pick
-            sizeText = "picked: " + (pick?.toString() ?: "none") + "\n" +
-                (sizes?.filter { it.width <= 1280 }?.take(12)
-                    ?.joinToString("\n") { it.toString() } ?: "no sizes")
+            sizeText = "picked: " + (pick?.toString() ?: "none")
             h.startPreview()
             h.addSurface(surfaceView.holder.surface, false)
-            h.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
-                UVCCamera.PIXEL_FORMAT_NV21)
+            applyCallback()
         }
 
         override fun onCameraClose(device: UsbDevice?) {}
@@ -105,26 +111,60 @@ class MainActivity : AppCompatActivity() {
         override fun onCancel(device: UsbDevice?) {}
     }
 
-    private fun onFrame(frame: ByteBuffer) {
-        cb++
-        if (busy) return
-        val size = helper?.previewSize ?: return
-        val w = size.width
-        val h = size.height
-        val n = w * h
-        if (frame.remaining() < n) return
-        busy = true
-        val t0 = System.nanoTime()
-
-        if (buf == null || buf!!.size != n) {
+    private fun ensure(n: Int, w: Int, h: Int) {
+        val b = bmp
+        if (buf == null || buf!!.size != n || b == null || b.width != w || b.height != h) {
             buf = ByteArray(n)
             acc = IntArray(n)
             pixels = IntArray(n)
             bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         }
-        val data = buf!!
-        frame.get(data, 0, n)
+    }
 
+    private fun onFrame(frame: ByteBuffer) {
+        cb++
+        if (busy) return
+        busy = true
+        val t0 = System.nanoTime()
+        var w = 0
+        var h = 0
+
+        if (rawMode) {
+            val len = frame.remaining()
+            if (jpg == null || jpg!!.size < len) jpg = ByteArray(len)
+            frame.get(jpg!!, 0, len)
+            val bm = BitmapFactory.decodeByteArray(jpg, 0, len)
+            if (bm == null) {
+                fail++
+                busy = false
+                return
+            }
+            w = bm.width
+            h = bm.height
+            val n = w * h
+            ensure(n, w, h)
+            val px0 = pixels!!
+            bm.getPixels(px0, 0, w, 0, 0, w, h)
+            bm.recycle()
+            val d = buf!!
+            for (i in 0 until n) {
+                val p = px0[i]
+                d[i] = ((((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 +
+                        (p and 0xFF) * 29) shr 8).toByte()
+            }
+        } else {
+            val size = helper?.previewSize
+            if (size == null) { busy = false; return }
+            w = size.width
+            h = size.height
+            val n = w * h
+            if (frame.remaining() < n) { busy = false; return }
+            ensure(n, w, h)
+            frame.get(buf!!, 0, n)
+        }
+
+        val n = w * h
+        val data = buf!!
         val bl = blackLevel
         val g = gain
         val c = contrast
@@ -162,9 +202,10 @@ class MainActivity : AppCompatActivity() {
             cb = 0
             lastStamp = now
         }
+        val mode = if (rawMode) "RAW" else "NV21"
         runOnUiThread {
             imageView.setImageBitmap(bmp)
-            info.text = "${w}x${h}  show ${fps}/s  recv ${cbFps}/s  ${ms} ms\n$sizeText"
+            info.text = "${w}x${h}  $mode  show ${fps}/s  recv ${cbFps}/s  ${ms} ms  fail $fail\n$sizeText"
             busy = false
         }
     }
@@ -184,7 +225,7 @@ class MainActivity : AppCompatActivity() {
 
         info = TextView(this)
         info.setTextColor(Color.WHITE)
-        info.textSize = 10f
+        info.textSize = 11f
         info.setBackgroundColor(Color.parseColor("#99000000"))
         info.setPadding(16, 4, 16, 4)
         root.addView(info, FrameLayout.LayoutParams(
@@ -200,10 +241,23 @@ class MainActivity : AppCompatActivity() {
         panel.addView(slider("Contrast", 25) { contrast = 0.5f + it / 100f * 4.5f })
         panel.addView(slider("Accumulation", 30) { accum = 0.02f + it / 100f * 0.98f })
 
+        val buttons = LinearLayout(this)
+        buttons.orientation = LinearLayout.HORIZONTAL
+
         val btn = Button(this)
         btn.text = "Green / B&W"
         btn.setOnClickListener { green = !green }
-        panel.addView(btn)
+        buttons.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val btnMode = Button(this)
+        btnMode.text = "Mode: RAW / NV21"
+        btnMode.setOnClickListener {
+            rawMode = !rawMode
+            applyCallback()
+        }
+        buttons.addView(btnMode, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        panel.addView(buttons)
 
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
