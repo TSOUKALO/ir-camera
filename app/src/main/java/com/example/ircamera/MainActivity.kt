@@ -3,26 +3,24 @@ package com.example.ircamera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.hardware.usb.UsbDevice
 import android.os.Bundle
 import android.view.Gravity
-import android.view.SurfaceView
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import com.herohan.uvcapp.CameraHelper
 import com.herohan.uvcapp.ICameraHelper
-import com.serenegiant.usb.IFrameCallback
-import com.serenegiant.usb.UVCCamera
-import java.nio.ByteBuffer
 
 class MainActivity : AppCompatActivity() {
 
     private var helper: ICameraHelper? = null
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var textureView: TextureView
     private lateinit var imageView: ImageView
     private lateinit var info: TextView
 
@@ -31,28 +29,31 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var contrast = 1.5f
     @Volatile private var accum = 0.30f
     @Volatile private var green = true
-    @Volatile private var rawMode = true
 
+    private var previewSurface: Surface? = null
+    private var cameraOpen = false
+    private var attached = false
+    private var sizeText = ""
+
+    private var srcBmp: Bitmap? = null
+    private var outBmp: Bitmap? = null
+    private var px: IntArray? = null
     private var acc: IntArray? = null
-    private var pixels: IntArray? = null
-    private var bmp: Bitmap? = null
-    private var buf: ByteArray? = null
-    private var jpg: ByteArray? = null
     private val inLut = IntArray(256)
     private val outLut = IntArray(256)
-    @Volatile private var busy = false
 
-    private var frames = 0
+    private var newFrame = false
+    private var camCount = 0
+    private var shownCount = 0
+    private var camFps = 0
+    private var shownFps = 0
+    private var lastMs = 0L
     private var lastStamp = System.nanoTime()
-    private var fps = 0
-    private var cb = 0
-    private var cbFps = 0
-    @Volatile private var fail = 0
-    @Volatile private var sizeText = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
+        textureView.postOnAnimation(loop)
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
         } else {
@@ -80,9 +81,12 @@ class MainActivity : AppCompatActivity() {
         helper = null
     }
 
-    private fun applyCallback() {
-        helper?.setFrameCallback(IFrameCallback { frame -> onFrame(frame) },
-            if (rawMode) UVCCamera.PIXEL_FORMAT_RAW else UVCCamera.PIXEL_FORMAT_NV21)
+    private fun tryAttach() {
+        val h = helper ?: return
+        val s = previewSurface ?: return
+        if (!cameraOpen || attached) return
+        h.addSurface(s, false)
+        attached = true
     }
 
     private val stateCallback = object : ICameraHelper.StateCallback {
@@ -101,70 +105,85 @@ class MainActivity : AppCompatActivity() {
             if (pick != null) h.previewSize = pick
             sizeText = "picked: " + (pick?.toString() ?: "none")
             h.startPreview()
-            h.addSurface(surfaceView.holder.surface, false)
-            applyCallback()
+            cameraOpen = true
+            attached = false
+            tryAttach()
         }
 
-        override fun onCameraClose(device: UsbDevice?) {}
+        override fun onCameraClose(device: UsbDevice?) {
+            cameraOpen = false
+            attached = false
+        }
+
         override fun onDeviceClose(device: UsbDevice?) {}
         override fun onDetach(device: UsbDevice?) {}
         override fun onCancel(device: UsbDevice?) {}
     }
 
-    private fun ensure(n: Int, w: Int, h: Int) {
-        val b = bmp
-        if (buf == null || buf!!.size != n || b == null || b.width != w || b.height != h) {
-            buf = ByteArray(n)
-            acc = IntArray(n)
-            pixels = IntArray(n)
-            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    private val textureListener = object : TextureView.SurfaceTextureListener {
+        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+            previewSurface = Surface(st)
+            tryAttach()
+        }
+
+        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+            previewSurface?.release()
+            previewSurface = null
+            attached = false
+            return true
+        }
+
+        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+            camCount++
+            newFrame = true
         }
     }
 
-    private fun onFrame(frame: ByteBuffer) {
-        cb++
-        if (busy) return
-        busy = true
-        val t0 = System.nanoTime()
-        var w = 0
-        var h = 0
-
-        if (rawMode) {
-            val len = frame.remaining()
-            if (jpg == null || jpg!!.size < len) jpg = ByteArray(len)
-            frame.get(jpg!!, 0, len)
-            val bm = BitmapFactory.decodeByteArray(jpg, 0, len)
-            if (bm == null) {
-                fail++
-                busy = false
-                return
+    private val loop = object : Runnable {
+        override fun run() {
+            if (newFrame && textureView.isAvailable) {
+                newFrame = false
+                processFrame()
             }
-            w = bm.width
-            h = bm.height
-            val n = w * h
-            ensure(n, w, h)
-            val px0 = pixels!!
-            bm.getPixels(px0, 0, w, 0, 0, w, h)
-            bm.recycle()
-            val d = buf!!
-            for (i in 0 until n) {
-                val p = px0[i]
-                d[i] = ((((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 +
-                        (p and 0xFF) * 29) shr 8).toByte()
+            val now = System.nanoTime()
+            if (now - lastStamp > 1_000_000_000L) {
+                camFps = camCount
+                shownFps = shownCount
+                camCount = 0
+                shownCount = 0
+                lastStamp = now
+                val size = helper?.previewSize
+                val res = if (size != null) "${size.width}x${size.height}" else "-"
+                info.text = "$res  cam ${camFps}/s  show ${shownFps}/s  ${lastMs} ms\n$sizeText"
             }
-        } else {
-            val size = helper?.previewSize
-            if (size == null) { busy = false; return }
-            w = size.width
-            h = size.height
-            val n = w * h
-            if (frame.remaining() < n) { busy = false; return }
-            ensure(n, w, h)
-            frame.get(buf!!, 0, n)
+            textureView.postOnAnimation(this)
         }
+    }
 
-        val n = w * h
-        val data = buf!!
+    private fun ensure(w: Int, h: Int) {
+        val b = srcBmp
+        if (b == null || b.width != w || b.height != h) {
+            srcBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            px = IntArray(w * h)
+            acc = IntArray(w * h)
+            imageView.setImageBitmap(outBmp)
+        }
+    }
+
+    private fun processFrame() {
+        val t0 = System.nanoTime()
+        val size = helper?.previewSize
+        val w = size?.width ?: 640
+        val h = size?.height ?: 480
+        ensure(w, h)
+        val src = srcBmp!!
+        textureView.getBitmap(src)
+        val p = px!!
+        src.getPixels(p, 0, w, 0, 0, w, h)
+
         val bl = blackLevel
         val g = gain
         val c = contrast
@@ -182,40 +201,31 @@ class MainActivity : AppCompatActivity() {
         val k = (accum * 256f).toInt().coerceIn(1, 256)
 
         val a = acc!!
-        val px = pixels!!
+        val n = w * h
         for (i in 0 until n) {
-            val v = inLut[data[i].toInt() and 0xFF] shl 8
+            val c0 = p[i]
+            val y = (((c0 shr 16) and 0xFF) * 77 + ((c0 shr 8) and 0xFF) * 150 +
+                    (c0 and 0xFF) * 29) shr 8
+            val v = inLut[y] shl 8
             var x = a[i]
             x += ((v - x) * k) shr 8
             a[i] = x
-            px[i] = outLut[x shr 8]
+            p[i] = outLut[x shr 8]
         }
-        bmp!!.setPixels(px, 0, w, 0, 0, w, h)
-
-        val ms = (System.nanoTime() - t0) / 1_000_000
-        frames++
-        val now = System.nanoTime()
-        if (now - lastStamp > 1_000_000_000L) {
-            fps = frames
-            frames = 0
-            cbFps = cb
-            cb = 0
-            lastStamp = now
-        }
-        val mode = if (rawMode) "RAW" else "NV21"
-        runOnUiThread {
-            imageView.setImageBitmap(bmp)
-            info.text = "${w}x${h}  $mode  show ${fps}/s  recv ${cbFps}/s  ${ms} ms  fail $fail\n$sizeText"
-            busy = false
-        }
+        outBmp!!.setPixels(p, 0, w, 0, 0, w, h)
+        imageView.invalidate()
+        shownCount++
+        lastMs = (System.nanoTime() - t0) / 1_000_000
     }
 
     private fun buildUi(): View {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
-        surfaceView = SurfaceView(this)
-        root.addView(surfaceView, FrameLayout.LayoutParams(2, 2))
+        textureView = TextureView(this)
+        textureView.surfaceTextureListener = textureListener
+        root.addView(textureView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         imageView = ImageView(this)
         imageView.setBackgroundColor(Color.BLACK)
@@ -241,23 +251,10 @@ class MainActivity : AppCompatActivity() {
         panel.addView(slider("Contrast", 25) { contrast = 0.5f + it / 100f * 4.5f })
         panel.addView(slider("Accumulation", 30) { accum = 0.02f + it / 100f * 0.98f })
 
-        val buttons = LinearLayout(this)
-        buttons.orientation = LinearLayout.HORIZONTAL
-
         val btn = Button(this)
         btn.text = "Green / B&W"
         btn.setOnClickListener { green = !green }
-        buttons.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val btnMode = Button(this)
-        btnMode.text = "Mode: RAW / NV21"
-        btnMode.setOnClickListener {
-            rawMode = !rawMode
-            applyCallback()
-        }
-        buttons.addView(btnMode, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        panel.addView(buttons)
+        panel.addView(btn)
 
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
